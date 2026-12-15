@@ -11,10 +11,12 @@ Future<void> controlDeviceWithFeedback(
 ) async {
   try {
     final changed = await provider.setDeviceState(deviceId, value);
-    if (changed && context.mounted && provider.mode == DataMode.demo) {
+    if (changed && context.mounted) {
+      final message = provider.mode == DataMode.demo
+          ? '$deviceName đã đổi trạng thái trong chế độ demo.'
+          : '$deviceName đã ${value ? 'bật' : 'tắt'} thành công.';
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text('$deviceName đã đổi trạng thái trong chế độ demo.')),
+        SnackBar(content: Text(message)),
       );
     }
   } on Exception catch (error) {

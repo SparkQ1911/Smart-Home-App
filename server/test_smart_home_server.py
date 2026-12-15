@@ -216,6 +216,7 @@ class SmartHomeServerTests(unittest.TestCase):
             "POST", "/api/auth/register", payload
         )
         self.assertEqual(registration["user"]["email"], email)
+        self.assertEqual(registration["user"]["role"], "user")
         self.assertNotIn("passwordHash", registration["user"])
         with self.assertRaises(HTTPError) as duplicate:
             self.request_json("POST", "/api/auth/register", payload)
@@ -231,6 +232,7 @@ class SmartHomeServerTests(unittest.TestCase):
             "GET", "/api/auth/me", token=login["token"]
         )
         self.assertEqual(profile["user"]["name"], "Mina")
+        self.assertEqual(profile["user"]["role"], "user")
 
         with self.assertRaises(HTTPError) as wrong_password:
             self.request_json(

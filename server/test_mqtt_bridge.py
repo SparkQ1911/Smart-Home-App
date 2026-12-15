@@ -1,6 +1,9 @@
 import unittest
 from types import SimpleNamespace
 
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
+
 from server.mqtt_bridge import MqttBridge
 from server.smart_home_server import SmartHomeStore
 
@@ -51,7 +54,8 @@ class MQTTBridgeTests(unittest.TestCase):
 
     def test_connects_with_tls_and_subscribes_to_sensor_and_state_topics(self):
         self.bridge.start()
-        self.client.on_connect(self.client, None, None, 0, None)
+        reason_code = ReasonCode(PacketTypes.CONNACK, identifier=0)
+        self.client.on_connect(self.client, None, None, reason_code, None)
 
         self.assertTrue(self.client.tls_enabled)
         self.assertEqual(self.client.connected_to, ("io.adafruit.com", 8883, 60))
@@ -67,6 +71,14 @@ class MQTTBridgeTests(unittest.TestCase):
                 "adafruit-user/f/red-state",
             },
         )
+
+    def test_disconnect_handles_paho_reason_code(self):
+        self.bridge.connected.set()
+        reason_code = ReasonCode(PacketTypes.DISCONNECT, identifier=0)
+
+        self.client.on_disconnect(self.client, None, None, reason_code, None)
+
+        self.assertFalse(self.bridge.connected.is_set())
 
     def test_publishes_app_commands_without_retaining_them(self):
         self.bridge.connected.set()

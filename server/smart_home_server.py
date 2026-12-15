@@ -6,20 +6,24 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from mysql.connector import IntegrityError, Error as MySQLError
 from mysql.connector.pooling import MySQLConnectionPool
 
 if __package__:
+    from .esp32_simulator import Esp32Simulator
     from .mqtt_bridge import BridgeUnavailableError, MqttBridge
 else:
+    from esp32_simulator import Esp32Simulator
     from mqtt_bridge import BridgeUnavailableError, MqttBridge
 
 
@@ -64,7 +68,12 @@ def _verify_password(password, encoded):
 
 
 def _public_user(user):
-    return {key: user[key] for key in ("id", "name", "email")}
+    return {
+        "id": user["id"],
+        "name": user["name"],
+        "email": user["email"],
+        "role": user.get("role", "user"),
+    }
 
 
 def _issue_token(user_id, secret):
@@ -293,6 +302,7 @@ class SmartHomeStore:
                 "id": str(uuid.uuid4()),
                 "name": name,
                 "email": email,
+                "role": "user",
                 "passwordHash": _hash_password(password),
                 "createdAt": now_iso(),
             }
@@ -317,6 +327,343 @@ class SmartHomeStore:
     def delete_user(self, user_id):
         with self.lock:
             return self.users.pop(user_id, None) is not None
+
+
+class SQLiteStore(SmartHomeStore):
+    def __init__(self, database_path):
+        super().__init__()
+        self.database_path = Path(database_path).expanduser()
+        if str(database_path) == ":memory:":
+            raise ValueError("SQLiteStore cần đường dẫn file để lưu dữ liệu bền.")
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize_database()
+        self._load_persistent_state()
+
+    @contextmanager
+    def _connection(self):
+        connection = sqlite3.connect(str(self.database_path), timeout=5)
+        connection.row_factory = sqlite3.Row
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _initialize_database(self):
+        with self._connection() as connection:
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    role TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS devices (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    room TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT,
+                    device_name TEXT,
+                    status TEXT,
+                    action TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_history_created_at
+                    ON history(created_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS sensors (
+                    room TEXT PRIMARY KEY,
+                    temperature REAL,
+                    humidity REAL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO devices
+                    (id, name, type, status, room, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        device["id"],
+                        device["name"],
+                        device["type"],
+                        device["status"],
+                        device["room"],
+                        order,
+                    )
+                    for order, device in enumerate(self.devices)
+                ],
+            )
+
+    def _load_persistent_state(self):
+        with self._connection() as connection:
+            self.devices = [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT id, name, type, status, room
+                    FROM devices
+                    ORDER BY sort_order, id
+                    """
+                )
+            ]
+            self.rooms = [
+                {
+                    "room": row["room"],
+                    "temperature": row["temperature"],
+                    "humidity": row["humidity"],
+                    "updatedAt": row["updated_at"],
+                }
+                for row in connection.execute(
+                    """
+                    SELECT room, temperature, humidity, updated_at
+                    FROM sensors ORDER BY room
+                    """
+                )
+            ]
+            self.updated_at = max(
+                (room["updatedAt"] for room in self.rooms),
+                default=None,
+            )
+            self.history = [
+                {
+                    "id": str(row["id"]),
+                    "deviceId": row["device_id"],
+                    "deviceName": row["device_name"],
+                    "status": row["status"],
+                    "action": row["action"],
+                    "details": json.loads(row["details_json"]),
+                    "createdAt": row["created_at"],
+                }
+                for row in connection.execute(
+                    """
+                    SELECT id, device_id, device_name, status, action,
+                           details_json, created_at
+                    FROM history
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 100
+                    """
+                )
+            ]
+
+    def health(self):
+        with self._connection() as connection:
+            connection.execute("SELECT 1").fetchone()
+        return {"status": "ok", "storage": "sqlite"}
+
+    def publish_sensors(self, rooms, updated_at):
+        with self.lock:
+            with self._connection() as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO sensors (room, temperature, humidity, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(room) DO UPDATE SET
+                        temperature = excluded.temperature,
+                        humidity = excluded.humidity,
+                        updated_at = excluded.updated_at
+                    """,
+                    [
+                        (
+                            room["room"],
+                            room.get("temperature"),
+                            room.get("humidity"),
+                            room.get("updatedAt", updated_at),
+                        )
+                        for room in rooms
+                    ],
+                )
+            super().publish_sensors(rooms, updated_at)
+
+    @staticmethod
+    def _insert_history(connection, action, device, details):
+        created_at = now_iso()
+        device_id = device.get("id") if device else None
+        device_name = device.get("name") if device else None
+        status = device.get("status") if device else None
+        cursor = connection.execute(
+            """
+            INSERT INTO history
+                (device_id, device_name, status, action, details_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                device_id,
+                device_name,
+                status,
+                action,
+                json.dumps(details or {}, ensure_ascii=False),
+                created_at,
+            ),
+        )
+        return {
+            "id": str(cursor.lastrowid),
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "status": status,
+            "action": action,
+            "details": details or {},
+            "createdAt": created_at,
+        }
+
+    def _append_history(self, entry):
+        if entry is not None:
+            self.history.insert(0, entry)
+            del self.history[100:]
+
+    def record(self, action, device=None, details=None):
+        with self.lock:
+            with self._connection() as connection:
+                entry = self._insert_history(connection, action, device, details)
+            self._append_history(entry)
+
+    def set_device_state(self, device_id, state):
+        with self.lock:
+            device = next(
+                (item for item in self.devices if item["id"] == device_id),
+                None,
+            )
+            if device is None:
+                return None
+            previous_state = device["status"]
+            updated_device = {**device, "status": state}
+            with self._connection() as connection:
+                connection.execute(
+                    "UPDATE devices SET status = ? WHERE id = ?",
+                    (state, device_id),
+                )
+                entry = (
+                    self._insert_history(
+                        connection,
+                        f"turned_{state.lower()}",
+                        updated_device,
+                        None,
+                    )
+                    if previous_state != state
+                    else None
+                )
+            device["status"] = state
+            self._append_history(entry)
+            return dict(device)
+
+    def report_device_state(self, device_id, state, command_id=None):
+        with self.lock:
+            device = next(
+                (item for item in self.devices if item["id"] == device_id),
+                None,
+            )
+            command = self.commands.get(command_id) if command_id else None
+            if device is None or (
+                command_id
+                and (command is None or command["deviceId"] != device_id)
+            ):
+                return None
+            previous_state = device["status"]
+            updated_device = {**device, "status": state}
+            with self._connection() as connection:
+                connection.execute(
+                    "UPDATE devices SET status = ? WHERE id = ?",
+                    (state, device_id),
+                )
+                entry = (
+                    self._insert_history(
+                        connection,
+                        f"reported_{state.lower()}",
+                        updated_device,
+                        None,
+                    )
+                    if previous_state != state
+                    else None
+                )
+            device["status"] = state
+            if command is not None and command["status"] == "pending":
+                command["reportedState"] = state
+                command["reportedAt"] = now_iso()
+                command["status"] = (
+                    "completed" if command["desiredState"] == state else "failed"
+                )
+            self._append_history(entry)
+            return dict(device)
+
+    def create_user(self, name, email, password):
+        user = {
+            "id": str(uuid.uuid4()),
+            "name": name,
+            "email": email,
+            "role": "user",
+            "passwordHash": _hash_password(password),
+            "createdAt": now_iso(),
+        }
+        try:
+            with self.lock, self._connection() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO users
+                        (id, name, email, role, password_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user["id"],
+                        user["name"],
+                        user["email"],
+                        user["role"],
+                        user["passwordHash"],
+                        user["createdAt"],
+                    ),
+                )
+        except sqlite3.IntegrityError as error:
+            raise AccountExistsError("Email này đã được đăng ký.") from error
+        return _public_user(user)
+
+    def authenticate_user(self, email, password):
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT id, name, email, role, password_hash
+                FROM users WHERE email = ? COLLATE NOCASE
+                """,
+                (email,),
+            ).fetchone()
+        if row is None or not _verify_password(password, row["password_hash"]):
+            return None
+        return _public_user(
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "email": row["email"],
+                "role": row["role"],
+            }
+        )
+
+    def get_user(self, user_id):
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT id, name, email, role FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        return _public_user(dict(row)) if row else None
+
+    def delete_user(self, user_id):
+        with self.lock, self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM users WHERE id = ?", (user_id,)
+            )
+            return cursor.rowcount > 0
 
 
 class MySQLStore(SmartHomeStore):
@@ -429,8 +776,8 @@ class MySQLStore(SmartHomeStore):
 
                 legacy_devices = [
                     ("living-light", "yellow", "Đèn vàng", "Phòng khách", 0),
-                    ("kitchen-fan", "blue", "Đèn xanh dương", "Chưa phân loại", 1),
-                    ("bedroom-ac", "green", "Đèn xanh lá", "Phòng ngủ", 2),
+                    ("kitchen-light", "blue", "Đèn xanh dương", "Nhà bếp", 1),
+                    ("bedroom-light", "green", "Đèn xanh lá", "Phòng ngủ", 2),
                     ("bathroom-light", "red", "Đèn đỏ", "Phòng tắm", 3),
                 ]
                 for old_id, new_id, name, room, order in legacy_devices:
@@ -881,7 +1228,8 @@ class MySQLStore(SmartHomeStore):
                 cursor.execute(
                     """
                     SELECT id, ten_hien_thi AS name,
-                           ten_dang_nhap AS email, mat_khau AS password_hash
+                       ten_dang_nhap AS email, vai_tro AS role,
+                       mat_khau AS password_hash
                     FROM nguoi_dung
                     WHERE ten_dang_nhap = %s
                     """,
@@ -900,7 +1248,8 @@ class MySQLStore(SmartHomeStore):
             try:
                 cursor.execute(
                     """
-                    SELECT id, ten_hien_thi AS name, ten_dang_nhap AS email
+                    SELECT id, ten_hien_thi AS name, ten_dang_nhap AS email,
+                           vai_tro AS role
                     FROM nguoi_dung WHERE id = %s
                     """,
                     (self._user_id(user_id),),
@@ -1356,31 +1705,69 @@ def main():
         raise SystemExit(
             "SMART_HOME_DEVICE_KEY must contain at least 32 characters."
         )
-    required = ("MYSQL_HOST", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD")
-    missing = [key for key in required if not os.environ.get(key)]
-    if missing:
-        raise SystemExit(
-            "Thiếu cấu hình MySQL: " + ", ".join(missing) + "."
+    simulation_mode = os.environ.get("SMART_HOME_SIMULATION", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    simulator = None
+    mqtt_bridge = None
+    if simulation_mode:
+        database_path = Path(
+            os.environ.get(
+                "SMART_HOME_SQLITE_PATH",
+                str(Path(__file__).with_name("smart_home_simulation.sqlite3")),
+            )
+        ).expanduser()
+        store = SQLiteStore(database_path)
+        try:
+            temperature = float(
+                os.environ.get("SMART_HOME_SIMULATED_TEMPERATURE", "28.5")
+            )
+            humidity = float(
+                os.environ.get("SMART_HOME_SIMULATED_HUMIDITY", "65")
+            )
+        except ValueError as error:
+            raise SystemExit(
+                "SMART_HOME_SIMULATED_TEMPERATURE/HUMIDITY phải là số."
+            ) from error
+        simulator = Esp32Simulator(
+            store,
+            temperature=temperature,
+            humidity=humidity,
         )
-    pool = MySQLConnectionPool(
-        pool_name="smart_home_api",
-        pool_size=10,
-        host=os.environ["MYSQL_HOST"],
-        port=int(os.environ.get("MYSQL_PORT", "3306")),
-        database=os.environ["MYSQL_DATABASE"],
-        user=os.environ["MYSQL_USER"],
-        password=os.environ["MYSQL_PASSWORD"],
-        connection_timeout=5,
-    )
-    store = MySQLStore(pool)
-    mqtt_bridge = MqttBridge.from_environment(store)
-    if mqtt_bridge is None:
+        simulator.start()
         print(
-            "MQTT bridge is disabled; set MQTT_USERNAME and MQTT_PASSWORD to enable it.",
+            "Đang chạy chế độ mô phỏng: dữ liệu lưu bằng SQLite tại "
+            f"{database_path}; không dùng MySQL hoặc MQTT cloud.",
             flush=True,
         )
     else:
-        mqtt_bridge.start()
+        required = ("MYSQL_HOST", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD")
+        missing = [key for key in required if not os.environ.get(key)]
+        if missing:
+            raise SystemExit(
+                "Thiếu cấu hình MySQL: " + ", ".join(missing) + "."
+            )
+        pool = MySQLConnectionPool(
+            pool_name="smart_home_api",
+            pool_size=10,
+            host=os.environ["MYSQL_HOST"],
+            port=int(os.environ.get("MYSQL_PORT", "3306")),
+            database=os.environ["MYSQL_DATABASE"],
+            user=os.environ["MYSQL_USER"],
+            password=os.environ["MYSQL_PASSWORD"],
+            connection_timeout=5,
+        )
+        store = MySQLStore(pool)
+        mqtt_bridge = MqttBridge.from_environment(store)
+        if mqtt_bridge is None:
+            print(
+                "MQTT bridge is disabled; set MQTT_USERNAME and MQTT_PASSWORD to enable it.",
+                flush=True,
+            )
+        else:
+            mqtt_bridge.start()
     server = create_server(
         host, port, store, auth_secret, device_key, mqtt_bridge=mqtt_bridge
     )
@@ -1393,6 +1780,8 @@ def main():
         server.server_close()
         if mqtt_bridge is not None:
             mqtt_bridge.stop()
+        if simulator is not None:
+            simulator.stop()
 
 
 if __name__ == "__main__":

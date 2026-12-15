@@ -51,6 +51,8 @@ class SettingsScreen extends StatelessWidget {
                 if (user != null) ...[
                   const SizedBox(height: 4),
                   Text(user.email),
+                  const SizedBox(height: 4),
+                  Text('Vai trò: ${user.role}'),
                 ],
               ],
             ),

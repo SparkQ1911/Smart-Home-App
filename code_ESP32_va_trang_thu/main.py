@@ -26,29 +26,26 @@ OUTPUT_OFF_LEVEL = 1 - OUTPUT_ACTIVE_LEVEL
 
 # Ngõ ra được khởi tạo ở trạng thái OFF; sơ đồ đèn LED dùng active-high.
 THIET_BI = {
-    "den_khach": Pin(22, Pin.OUT, value=OUTPUT_OFF_LEVEL),
-    "quat":      Pin(23, Pin.OUT, value=OUTPUT_OFF_LEVEL),
-    "den_ngu":   Pin(18, Pin.OUT, value=OUTPUT_OFF_LEVEL),
-    "den_tam":   Pin(17, Pin.OUT, value=OUTPUT_OFF_LEVEL),
+    "den_khach": Pin(19, Pin.OUT, value=OUTPUT_OFF_LEVEL),
+    "den_xanh_duong": Pin(23, Pin.OUT, value=OUTPUT_OFF_LEVEL),
+    "den_ngu":   Pin(22, Pin.OUT, value=OUTPUT_OFF_LEVEL),
+    "den_tam":   Pin(18, Pin.OUT, value=OUTPUT_OFF_LEVEL),
 }
 COMMAND_FEEDS = {
     "den_khach": "yellow-command",
-    "quat": "blue-command",
+    "den_xanh_duong": "blue-command",
     "den_ngu": "green-command",
     "den_tam": "red-command",
 }
 STATE_FEEDS = {
     "den_khach": "yellow-state",
-    "quat": "blue-state",
+    "den_xanh_duong": "blue-state",
     "den_ngu": "green-state",
     "den_tam": "red-state",
 }
 cam_bien = dht.DHT22(Pin(15))
-
-che_do = "TAY"     # TAY = nguoi dung bam | TUDONG = quat tu chay theo nhiet do
-nguong = 30.0      # do C: nong hon thi bat quat
 client = None
-lan_doc_cuoi = 0
+lan_doc_cuoi = time.ticks_ms() - 10000
 lan_gui_mqtt_cuoi = time.ticks_ms() - 1100
 
 
@@ -58,9 +55,13 @@ def ket_noi_wifi():
     if not wlan.isconnected():
         print("Dang ket noi WiFi", end="")
         wlan.connect(WIFI_SSID, WIFI_PASS)
-        while not wlan.isconnected():
+        for _ in range(50):
+            if wlan.isconnected():
+                break
             time.sleep(0.3)
             print(".", end="")
+        if not wlan.isconnected():
+            raise OSError("Khong ket noi duoc WiFi trong 15 giay")
     print(" OK, IP:", wlan.ifconfig()[0])
 
 
@@ -92,9 +93,6 @@ def nhan_tin(topic, msg):
     nd = msg.decode().strip()
     for ten in THIET_BI:
         if t == GOC + COMMAND_FEEDS[ten]:
-            if ten == "quat" and che_do == "TUDONG":
-                print("Che do TUDONG: bo qua lenh tay cua quat")
-                return
             if nd.upper() in ("ON", "OFF"):
                 lan_gui_mqtt_cuoi = time.ticks_ms()
                 dat_thiet_bi(ten, nd.upper() == "ON")
@@ -129,30 +127,24 @@ def ket_noi_mqtt():
     return c
 
 
-def doc_cam_bien_va_xu_ly():
+def doc_cam_bien():
     try:
         cam_bien.measure()
-        t = cam_bien.temperature()
-        h = cam_bien.humidity()
+        temperature = cam_bien.temperature()
+        humidity = cam_bien.humidity()
     except OSError:
         print("Khong doc duoc DHT22")
         return
-    gui_mqtt("sensor-temperature", "%.2f" % t)
-    gui_mqtt("sensor-humidity", "%.2f" % h)
-    print("Cam bien: %.1f C, %.1f %%" % (t, h))
-    if che_do == "TUDONG":
-        dang_bat = THIET_BI["quat"].value() == OUTPUT_ACTIVE_LEVEL
-        if t > nguong and not dang_bat:
-            dat_thiet_bi("quat", True)
-        elif t < nguong - 1 and dang_bat:
-            dat_thiet_bi("quat", False)
+    gui_mqtt("sensor-temperature", "%.2f" % temperature)
+    gui_mqtt("sensor-humidity", "%.2f" % humidity)
+    print("Cam bien: %.1f C, %.1f%%" % (temperature, humidity))
 
 
-ket_noi_wifi()
 thoi_gian_cho_ket_noi_lai = 5
 while True:
     try:
         if client is None:
+            ket_noi_wifi()
             client = ket_noi_mqtt()
             thoi_gian_cho_ket_noi_lai = 5
             for ten in THIET_BI:
@@ -160,11 +152,10 @@ while True:
         client.check_msg()
         if time.ticks_diff(time.ticks_ms(), lan_doc_cuoi) > 10000:
             lan_doc_cuoi = time.ticks_ms()
-            doc_cam_bien_va_xu_ly()
+            doc_cam_bien()
         time.sleep(0.1)
     except Exception as e:
         print("Mat ket noi:", e, "- thu lai sau", thoi_gian_cho_ket_noi_lai, "s")
         client = None
         time.sleep(thoi_gian_cho_ket_noi_lai)
         thoi_gian_cho_ket_noi_lai = min(thoi_gian_cho_ket_noi_lai * 2, 60)
-        ket_noi_wifi()

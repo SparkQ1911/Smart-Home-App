@@ -6,7 +6,9 @@
 *.swp
 .DS_Store
 server/.env.local
+/server/smart_home_simulation.sqlite3*
 code_ESP32_va_trang_thu/machine_config.py
+code_ESP32_va_trang_thu/smart_home_esp32/machine_config.h
 .atom/
 .build/
 .buildlog/

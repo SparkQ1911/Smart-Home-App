@@ -80,6 +80,7 @@ void main() {
                 'id': 'user-1',
                 'name': 'Linh',
                 'email': 'linh@example.com',
+                'role': 'user',
               },
             }),
             200,
@@ -94,6 +95,7 @@ void main() {
                 'id': 'user-1',
                 'name': 'Linh',
                 'email': 'linh@example.com',
+                'role': 'user',
               },
             }),
             200,
@@ -115,6 +117,7 @@ void main() {
       token = session.token;
       service.setAccessToken(token);
       expect((await service.getCurrentUser()).email, 'linh@example.com');
+      expect(session.user.role, 'user');
       await service.deleteAccount(password: 'safe-password');
       service.dispose();
     });

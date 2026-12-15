@@ -109,7 +109,8 @@ class MqttBridge:
             raise BridgeUnavailableError("Không gửi được lệnh tới MQTT broker.")
 
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
-        if int(reason_code) != 0:
+        reason_code_value = getattr(reason_code, "value", reason_code)
+        if reason_code_value != 0:
             print(f"MQTT connection rejected: {reason_code}", flush=True)
             self.connected.clear()
             return
@@ -134,7 +135,8 @@ class MqttBridge:
         self.connected.clear()
         with self._lock:
             self._received_sensor_feeds.clear()
-        if int(reason_code) != 0:
+        reason_code_value = getattr(reason_code, "value", reason_code)
+        if reason_code_value != 0:
             print(f"MQTT connection lost: {reason_code}", flush=True)
 
     def _on_message(self, client, userdata, message):
