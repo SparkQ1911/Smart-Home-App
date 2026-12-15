@@ -14,6 +14,14 @@ DEVICE_TOPICS = {
 }
 TEMPERATURE_FEED = "sensor-temperature"
 HUMIDITY_FEED = "sensor-humidity"
+# Chế độ Tay/Tự động của đèn nhà bếp (blue). Adafruit IO miễn phí chỉ cho 10 feed
+# nên lệnh chế độ đi chung feed của đèn blue: lệnh "TUDONG 28.5" vào blue-command,
+# ESP32 báo lại "TUDONG 28.5" ở blue-state (khác với "ON"/"OFF" của đèn).
+AUTO_MODE_DEVICE = "blue"
+AUTO_MODES = {"TAY", "TUDONG"}
+THRESHOLD_MIN = 0.0
+THRESHOLD_MAX = 80.0
+AUTO_MODE_PENDING_SECONDS = 120
 
 
 class BridgeUnavailableError(RuntimeError):
@@ -44,6 +52,10 @@ class MqttBridge:
         self._lock = threading.Lock()
         self._command_publish_lock = threading.Lock()
         self._last_command_published_at = 0.0
+        # Chế độ do ESP32 báo về (mode/threshold) và lệnh app vừa gửi đang chờ ESP32 xác nhận
+        self._auto_mode = {"mode": None, "threshold": None, "updatedAt": None}
+        self._auto_mode_pending = None
+        self._auto_mode_pending_at = 0.0
 
         if client is None:
             try:
@@ -108,6 +120,77 @@ class MqttBridge:
         if result.rc != 0:
             raise BridgeUnavailableError("Không gửi được lệnh tới MQTT broker.")
 
+    @staticmethod
+    def validate_auto_mode(mode, threshold):
+        if not isinstance(mode, str) or mode.strip().upper() not in AUTO_MODES:
+            raise ValueError("mode phải là TAY hoặc TUDONG.")
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise ValueError("threshold phải là số.")
+        if not math.isfinite(threshold) or not (
+            THRESHOLD_MIN <= threshold <= THRESHOLD_MAX
+        ):
+            raise ValueError("threshold phải từ 0 đến 80 độ C.")
+        return mode.strip().upper(), round(float(threshold), 1)
+
+    def publish_auto_mode(self, mode, threshold):
+        mode, threshold = self.validate_auto_mode(mode, threshold)
+        if not self.connected.is_set():
+            raise BridgeUnavailableError("MQTT broker chưa kết nối.")
+        with self._command_publish_lock:
+            elapsed = time.monotonic() - self._last_command_published_at
+            if elapsed < 1.1:
+                time.sleep(1.1 - elapsed)
+            result = self.client.publish(
+                self._feed_topic(DEVICE_TOPICS[AUTO_MODE_DEVICE][0]),
+                f"{mode} {threshold:.1f}",
+                qos=1,
+                retain=False,
+            )
+            if result.rc == 0:
+                self._last_command_published_at = time.monotonic()
+        if result.rc != 0:
+            raise BridgeUnavailableError("Không gửi được lệnh tới MQTT broker.")
+        pending = {"mode": mode, "threshold": threshold, "sentAt": self._now_iso()}
+        with self._lock:
+            self._auto_mode_pending = pending
+            self._auto_mode_pending_at = time.monotonic()
+        return dict(pending)
+
+    def get_auto_mode(self):
+        with self._lock:
+            # Lệnh chờ quá lâu mà ESP32 không xác nhận thì bỏ, app hiện lại chế độ thật
+            if (
+                self._auto_mode_pending is not None
+                and time.monotonic() - self._auto_mode_pending_at
+                > AUTO_MODE_PENDING_SECONDS
+            ):
+                self._auto_mode_pending = None
+            result = dict(self._auto_mode)
+            result["pending"] = (
+                dict(self._auto_mode_pending) if self._auto_mode_pending else None
+            )
+        result["connected"] = self.connected.is_set()
+        return result
+
+    def _handle_auto_mode_state(self, payload):
+        parts = payload.decode("utf-8").strip().upper().replace(",", ".").split()
+        if len(parts) != 2 or parts[0] not in AUTO_MODES:
+            raise ValueError("Mode state must look like 'TUDONG 30.0'.")
+        mode, threshold = self.validate_auto_mode(parts[0], float(parts[1]))
+        with self._lock:
+            self._auto_mode = {
+                "mode": mode,
+                "threshold": threshold,
+                "updatedAt": self._now_iso(),
+            }
+            pending = self._auto_mode_pending
+            if (
+                pending is not None
+                and pending["mode"] == mode
+                and pending["threshold"] == threshold
+            ):
+                self._auto_mode_pending = None
+
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
         reason_code_value = getattr(reason_code, "value", reason_code)
         if reason_code_value != 0:
@@ -153,6 +236,11 @@ class MqttBridge:
                 ),
                 None,
             )
+            if device_id == AUTO_MODE_DEVICE and message.payload.decode(
+                "utf-8"
+            ).strip().upper().split()[:1] in (["TAY"], ["TUDONG"]):
+                self._handle_auto_mode_state(message.payload)
+                return
             if device_id is not None:
                 self._handle_device_state(device_id, message.payload)
                 return

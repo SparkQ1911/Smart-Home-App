@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../config/app_config.dart';
 import '../models/auth_user.dart';
+import '../models/auto_mode.dart';
 import '../models/device.dart';
 import '../models/history_entry.dart';
 import '../models/sensor_data.dart';
@@ -41,6 +42,10 @@ class SmartHomeProvider extends ChangeNotifier {
   SensorData? sensors;
   List<Device> devices = const [];
   List<HistoryEntry> history = const [];
+  // Che do Tay/Tu dong cua den nha bep (them 2026-12-15)
+  AutoModeState? autoMode;
+  String? autoModeError;
+  bool isSendingAutoMode = false;
   final Set<String> _busyDeviceIds = {};
   Timer? _pollTimer;
   bool _isRefreshing = false;
@@ -208,6 +213,8 @@ class SmartHomeProvider extends ChangeNotifier {
       ],
     );
     history = const [];
+    autoMode = null;
+    autoModeError = null;
     notifyListeners();
   }
 
@@ -238,7 +245,7 @@ class SmartHomeProvider extends ChangeNotifier {
       isConnected = true;
       connectionError = null;
       notifyListeners();
-      await Future.wait([loadSensors(), loadHistory()]);
+      await Future.wait([loadSensors(), loadHistory(), loadAutoMode()]);
       _startPolling();
     } on ApiException catch (error) {
       mode = DataMode.server;
@@ -256,7 +263,7 @@ class SmartHomeProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> refresh() async {
+  Future<void> refresh({bool silent = false}) async {
     if (mode == DataMode.demo) {
       _loadDemoData();
       return;
@@ -264,19 +271,29 @@ class SmartHomeProvider extends ChangeNotifier {
     if (_isRefreshing) return;
     _isRefreshing = true;
     try {
-      await Future.wait([loadDevices(), loadSensors(), loadHistory()]);
+      await Future.wait([
+        loadDevices(silent: silent),
+        loadSensors(silent: silent),
+        loadHistory(silent: silent),
+        loadAutoMode(),
+      ]);
     } finally {
       _isRefreshing = false;
     }
   }
 
-  Future<void> loadDevices() async {
+  // silent = true: lan tu cap nhat moi 3 giay, khong hien vong xoay nen
+  // danh sach khong bi nhay. Chi lan dau (hoac bam tai lai) moi hien vong xoay.
+  Future<void> loadDevices({bool silent = false}) async {
     if (mode == DataMode.demo) return;
-    isLoadingDevices = true;
-    devicesError = null;
-    notifyListeners();
+    if (!silent) {
+      isLoadingDevices = true;
+      devicesError = null;
+      notifyListeners();
+    }
     try {
       devices = await _apiService.getDevices();
+      devicesError = null;
       isConnected = true;
       connectionError = null;
     } on ApiException catch (error) {
@@ -289,13 +306,16 @@ class SmartHomeProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> loadSensors() async {
+  Future<void> loadSensors({bool silent = false}) async {
     if (mode == DataMode.demo) return;
-    isLoadingSensors = true;
-    sensorsError = null;
-    notifyListeners();
+    if (!silent) {
+      isLoadingSensors = true;
+      sensorsError = null;
+      notifyListeners();
+    }
     try {
       sensors = await _apiService.getLatestSensors();
+      sensorsError = null;
       isConnected = true;
     } on ApiException catch (error) {
       sensorsError = error.message;
@@ -305,11 +325,13 @@ class SmartHomeProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> loadHistory() async {
+  Future<void> loadHistory({bool silent = false}) async {
     if (mode == DataMode.demo) return;
-    isLoadingHistory = true;
-    historyError = null;
-    notifyListeners();
+    if (!silent) {
+      isLoadingHistory = true;
+      historyError = null;
+      notifyListeners();
+    }
     try {
       history = await _apiService.getHistory();
       historySupported = true;
@@ -320,6 +342,40 @@ class SmartHomeProvider extends ChangeNotifier {
       historyError = error.message;
     } finally {
       isLoadingHistory = false;
+      notifyListeners();
+    }
+  }
+
+  // Hoi server che do dang chay (ESP32 bao ve qua MQTT). Loi thi giu gia tri cu.
+  Future<void> loadAutoMode() async {
+    if (mode == DataMode.demo) return;
+    try {
+      autoMode = await _apiService.getAutoMode();
+      autoModeError = null;
+    } on ApiException catch (error) {
+      autoModeError = error.message;
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  // Gui lenh doi che do + nguong; ESP32 xac nhan thi lan hoi sau se hien dung.
+  Future<void> setAutoMode({
+    required bool isAuto,
+    required double threshold,
+  }) async {
+    if (mode == DataMode.demo || isSendingAutoMode) return;
+    isSendingAutoMode = true;
+    autoModeError = null;
+    notifyListeners();
+    try {
+      await _apiService.setAutoMode(isAuto: isAuto, threshold: threshold);
+      await loadAutoMode();
+    } on ApiException catch (error) {
+      autoModeError = error.message;
+      rethrow;
+    } finally {
+      isSendingAutoMode = false;
       notifyListeners();
     }
   }
@@ -367,7 +423,7 @@ class SmartHomeProvider extends ChangeNotifier {
           !isLoadingDevices &&
           !isLoadingSensors &&
           !isLoadingHistory) {
-        refresh();
+        refresh(silent: true);
       }
     });
   }

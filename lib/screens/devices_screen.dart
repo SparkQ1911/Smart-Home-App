@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../models/device.dart';
 import '../providers/smart_home_provider.dart';
+import '../widgets/auto_mode_card.dart';
 import '../widgets/device_card.dart';
 import '../widgets/device_control_feedback.dart';
 
@@ -24,6 +25,11 @@ class DevicesScreen extends StatelessWidget {
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: 12),
+          // The chon che do Tay/Tu dong (them 2026-12-15), chi hien khi noi server that
+          if (provider.mode == DataMode.server) ...[
+            const AutoModeCard(),
+            const SizedBox(height: 4),
+          ],
           if (provider.isLoadingDevices)
             const Center(
               child: Padding(

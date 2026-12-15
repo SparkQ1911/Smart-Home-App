@@ -143,7 +143,7 @@ class SmartHomeStore:
                 "name": "Đèn xanh dương",
                 "type": "light",
                 "status": "OFF",
-                "room": "Chưa phân loại",
+                "room": "Nhà bếp",
             },
         ]
         self.rooms = []
@@ -854,7 +854,7 @@ class MySQLStore(SmartHomeStore):
                         "Đèn xanh dương",
                         "light",
                         "OFF",
-                        "Chưa phân loại",
+                        "Nhà bếp",
                         1,
                     ),
                     (
@@ -1413,6 +1413,24 @@ def create_server(
             if path == "/api/history":
                 self._send_json(200, {"history": store.list_history()})
                 return
+            if path == "/api/auto-mode":
+                # Chế độ Tay/Tự động của đèn nhà bếp, do ESP32 báo về qua MQTT
+                if mqtt_bridge is None:
+                    self._send_json(
+                        200,
+                        {
+                            "available": False,
+                            "mode": None,
+                            "threshold": None,
+                            "updatedAt": None,
+                            "pending": None,
+                        },
+                    )
+                else:
+                    self._send_json(
+                        200, {"available": True, **mqtt_bridge.get_auto_mode()}
+                    )
+                return
             parts = path.split("/")
             if (
                 len(parts) == 6
@@ -1452,6 +1470,11 @@ def create_server(
                     if not self._authorized_device():
                         return
                     self._publish(payload)
+                    return
+                if path == "/api/auto-mode":
+                    if self._authorized_user() is None:
+                        return
+                    self._set_auto_mode(payload)
                     return
                 parts = path.split("/")
                 if (
@@ -1664,6 +1687,18 @@ def create_server(
                     "desiredState": command["desiredState"],
                 },
             )
+
+        def _set_auto_mode(self, payload):
+            # App gửi {"mode": "TAY"|"TUDONG", "threshold": 28.5}; server chuyển qua MQTT
+            mode, threshold = MqttBridge.validate_auto_mode(
+                payload.get("mode"), payload.get("threshold")
+            )
+            if mqtt_bridge is None:
+                raise BridgeUnavailableError(
+                    "Server chưa nối MQTT nên không đổi được chế độ."
+                )
+            pending = mqtt_bridge.publish_auto_mode(mode, threshold)
+            self._send_json(202, {"status": "pending", **pending})
 
         def _report_device_state(self, device_id, payload):
             state = payload.get("state")

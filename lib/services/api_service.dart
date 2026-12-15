@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../models/auto_mode.dart';
 import '../models/device.dart';
 import '../models/auth_user.dart';
 import '../models/history_entry.dart';
@@ -206,6 +207,30 @@ class ApiService {
     }
     throw const ApiException(
       'Thiết bị chưa phản hồi lệnh. Kiểm tra kết nối ESP32 rồi thử lại.',
+    );
+  }
+
+  // Che do Tay/Tu dong cua den nha bep (them 2026-12-15)
+  Future<AutoModeState> getAutoMode() async {
+    final payload = await _get('/api/auto-mode');
+    try {
+      return AutoModeState.fromJson(_asMap(payload, 'chế độ'));
+    } on TypeError {
+      throw const ApiException('Dữ liệu chế độ không hợp lệ.');
+    }
+  }
+
+  Future<void> setAutoMode({
+    required bool isAuto,
+    required double threshold,
+  }) async {
+    await _request(
+      'POST',
+      '/api/auto-mode',
+      body: jsonEncode({
+        'mode': isAuto ? 'TUDONG' : 'TAY',
+        'threshold': threshold,
+      }),
     );
   }
 
